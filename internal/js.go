@@ -21,7 +21,10 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	wasm2go "github.com/goccy/spidermonkeywasm2go"
 	"github.com/goccy/spidermonkeywasm2go/base"
@@ -160,6 +163,7 @@ type JS struct {
 	// mmapped is the linear memory when it came from a shared copy-on-write
 	// image; Go's GC does not manage it, so Close must unmap it explicitly.
 	mmapped []byte
+	life    lifecycle
 }
 
 // interrupter holds the pre-resolved interrupt addresses so fire can run
@@ -184,6 +188,9 @@ type interrupter struct {
 // arrives and spin Eval forever.
 func (ip *interrupter) fire() {
 	base.AccessMemory(ip.m.g, func(mem []byte) {
+		if mem == nil {
+			return // the interpreter was closed
+		}
 		binary.LittleEndian.PutUint32(mem[ip.flagAddr:], 1)
 		if ip.bitsAddr != 0 {
 			bits := binary.LittleEndian.Uint32(mem[ip.bitsAddr:])
@@ -192,36 +199,233 @@ func (ip *interrupter) fire() {
 	})
 }
 
-// withContext runs one bridge call, aborting it if ctx is cancelled or times
-// out. The call runs in its own goroutine so this can return the moment ctx is
-// done: on cancellation it fires the interrupt (which stops the script at the
-// next bytecode loop head) and waits for the call to unwind, then returns
-// ctx.Err(). A non-cancellable ctx (Background/TODO) has a nil Done channel, so
-// that select arm never fires and this just waits for the call. ctx must be
-// non-nil.
-func (js *JS) withContext(ctx context.Context, run func() (string, error)) (string, error) {
-	type out struct {
-		raw string
-		err error
+// clear takes back an interrupt the script it was meant for did not consume.
+func (ip *interrupter) clear() {
+	base.AccessMemory(ip.m.g, func(mem []byte) {
+		if mem == nil {
+			return
+		}
+		binary.LittleEndian.PutUint32(mem[ip.flagAddr:], 0)
+		if ip.bitsAddr != 0 {
+			bits := binary.LittleEndian.Uint32(mem[ip.bitsAddr:])
+			binary.LittleEndian.PutUint32(mem[ip.bitsAddr:], bits&^ip.bitsValue)
+		}
+	})
+}
+
+// call is one call made under a context that can be cancelled.
+type call struct {
+	ctx context.Context
+	// entered is closed once the call holds the instance's lock. Until then
+	// the guest may be running somebody else's call, which must not be stopped.
+	entered chan struct{}
+	// done is set, under lifecycle.mu, when the call leaves the guest: from
+	// then on neither an interrupt nor a stop may be issued for it.
+	done bool
+}
+
+// invokeContext is invokeMethod under ctx. The call runs in its own goroutine so
+// that this can act the moment ctx is done. A call still waiting for the instance
+// is given up, and never enters the guest. One that is running is interrupted,
+// which ends the script at its next bytecode loop head, and waited for. The error
+// is then ctx.Err(), next to the reply that reports the interrupt.
+//
+// A script that does not reach a loop head (a native builtin that runs for
+// minutes) never sees the interrupt. After stopGrace of guest code running on,
+// the instance itself is stopped (see stopGuest), which ends it: the error
+// then also wraps ErrTerminated.
+func (js *JS) invokeContext(ctx context.Context, mid int32, req []byte) ([]byte, error) {
+	if ctx.Done() == nil {
+		return js.invokeMethod(mid, req)
 	}
-	ch := make(chan out, 1)
+	c := &call{ctx: ctx, entered: make(chan struct{})}
+	var resp []byte
+	var err error
+	returned := make(chan struct{})
 	go func() {
-		raw, err := run()
-		ch <- out{raw, err}
+		defer close(returned)
+		resp, err = js.invokeCall(c, mid, req)
 	}()
 	select {
-	case o := <-ch:
-		return o.raw, o.err
+	case <-returned:
+		return resp, err
 	case <-ctx.Done():
+	}
+	select {
+	case <-c.entered:
+		js.interruptUntil(c, returned)
+	default:
+		return nil, ctx.Err()
+	}
+	if err := js.life.ended(); err != nil {
+		return nil, errors.Join(ctx.Err(), err)
+	}
+	return resp, ctx.Err()
+}
+
+// interruptUntil interrupts c until returned is closed, and stops the instance
+// if that takes too long. The interrupt is repeated because a script nested in
+// the call (one a host function runs) can consume it.
+func (js *JS) interruptUntil(c *call, returned <-chan struct{}) {
+	js.interrupt(c)
+	tick := time.NewTicker(stopGrace / stopSamples)
+	defer tick.Stop()
+	for busy := 0; busy < stopSamples; {
+		select {
+		case <-returned:
+			return
+		case <-tick.C:
+		}
+		js.interrupt(c)
+		// The invoke lock is free while a host function or a module loader
+		// runs, which is not the guest running on: the interrupt takes effect
+		// when that returns, and the grace period starts over. A write to
+		// Stdout or Stderr keeps the lock, so one that blocks does count.
+		if js.m.mu.TryLock() {
+			js.m.mu.Unlock()
+			busy = 0
+		} else {
+			busy++
+		}
+	}
+	js.stopGuest(c)
+	<-returned
+}
+
+// interrupt fires the interrupt for c unless it has left the guest.
+func (js *JS) interrupt(c *call) {
+	js.life.mu.Lock()
+	defer js.life.mu.Unlock()
+	if !c.done {
 		js.intr.fire()
-		o := <-ch // interrupt stops the script; wait for the call to unwind
-		return o.raw, ctx.Err()
 	}
 }
 
-// EvalContext runs src under ctx (see withContext).
+// leave marks c as out of the guest. The caller holds the instance's lock, so
+// an interrupt that came too late for c is gone before the next call enters.
+func (js *JS) leave(c *call) {
+	js.life.mu.Lock()
+	defer js.life.mu.Unlock()
+	c.done = true
+	if c.ctx.Err() != nil {
+		js.intr.clear()
+	}
+}
+
+const (
+	// stopGrace is how long guest code may run on after an interrupt before
+	// the instance is stopped, and stopSamples how often that is looked at.
+	stopGrace   = time.Second
+	stopSamples = 20
+)
+
+// ErrTerminated is wrapped by the error of every call on an interpreter that
+// has ended: its guest trapped (an access outside its memory, an engine abort
+// such as running out of memory), or was stopped because it did not respond to
+// an interrupt. The engine was cut off mid-operation, so nothing in the
+// instance can be relied on any more; it can only be closed.
+var ErrTerminated = errors.New("the interpreter was terminated")
+
+// ErrClosed is the error of every call on a closed interpreter.
+var ErrClosed = errors.New("the interpreter is closed")
+
+// lifecycle is what cannot be read back from the instance: whether it has
+// ended, and whether it may still be stopped from outside.
+type lifecycle struct {
+	mu sync.Mutex
+	// end is why no call may enter the instance any more; nil while it runs.
+	end error
+	// agents is set before the first agent starts. The agents' goroutines
+	// share the instance's stop request, and one that takes it ends the host
+	// process (wasm2go lets a trap on an agent's goroutine take the process
+	// down), so an instance that has had agents is never stopped.
+	agents bool
+}
+
+func (l *lifecycle) ended() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.end
+}
+
+func (l *lifecycle) hadAgents() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.agents
+}
+
+// startAgents records that the instance has agents from now on, unless it has
+// ended.
+func (l *lifecycle) startAgents() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.end != nil {
+		return l.end
+	}
+	l.agents = true
+	return nil
+}
+
+// finish records why the instance ended. The first reason stays.
+func (l *lifecycle) finish(err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.end == nil {
+		l.end = err
+	}
+}
+
+// close records that the instance is closed, and reports whether it was not
+// before: the caller that is told so gives the memory back.
+func (l *lifecycle) close() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.end == ErrClosed {
+		return false
+	}
+	l.end = ErrClosed
+	return true
+}
+
+// stopGuest ends the instance: its code panics within the next steps it takes
+// (wasm2go's step budget), or at once if it is parked in Atomics.wait. Unlike
+// the interrupt it needs nothing of the engine. It does nothing to an instance
+// that has had agents (see lifecycle.agents), or once c has left the guest.
+func (js *JS) stopGuest(c *call) {
+	js.life.mu.Lock()
+	defer js.life.mu.Unlock()
+	if c.done || js.life.agents || js.life.end != nil {
+		return
+	}
+	// Ended whether or not the running call gets to notice: the request stays
+	// pending in the instance and would stop the next call instead.
+	js.life.end = fmt.Errorf("%w: it did not respond to an interrupt", ErrTerminated)
+	js.m.g.Interrupt()
+	base.EndAgents(js.m.g, base.ErrInterrupted)
+}
+
+// EndIfTerminated panics if the instance m has ended, to unwind the guest
+// frames below a host function: a call the function made back into the
+// interpreter trapped, and the code that called the function must not run on
+// over what the trap left behind. The panic ends the outermost call with an
+// error, as a trap does. An agent's goroutine is left alone.
+func (js *JS) EndIfTerminated(m *base.Module) {
+	if m != js.m.g {
+		return
+	}
+	if err := js.life.ended(); err != nil {
+		panic(err)
+	}
+}
+
+// EvalContext runs src under ctx (see invokeContext).
 func (js *JS) EvalContext(ctx context.Context, src string) (string, error) {
-	return js.withContext(ctx, func() (string, error) { return js.Eval(src) })
+	buf := pbNewBuf()
+	buf = pbAppendUint64(buf, 1, js.h)
+	buf = pbAppendString(buf, 2, src)
+	buf = pbAppendUint64(buf, 3, uint64(len(src)))
+	resp, err := js.invokeContext(ctx, midEval, buf)
+	return readScalarAtField(resp, 1, (*pbReader).readString), err
 }
 
 // EvalModule compiles src as an ES module registered under specifier, loads its
@@ -229,22 +433,19 @@ func (js *JS) EvalContext(ctx context.Context, src string) (string, error) {
 // links, evaluates, and drains the job queue. Same {ok,result,error} envelope
 // as Eval.
 func (js *JS) EvalModule(specifier, src string) (string, error) {
+	return js.EvalModuleContext(context.Background(), specifier, src)
+}
+
+// EvalModuleContext runs EvalModule under ctx (see invokeContext).
+func (js *JS) EvalModuleContext(ctx context.Context, specifier, src string) (string, error) {
 	buf := pbNewBuf()
 	buf = pbAppendUint64(buf, 1, js.h)
 	buf = pbAppendString(buf, 2, specifier)
 	buf = pbAppendUint64(buf, 3, uint64(len(specifier)))
 	buf = pbAppendString(buf, 4, src)
 	buf = pbAppendUint64(buf, 5, uint64(len(src)))
-	resp, err := js.invokeMethod(midEvalModule, buf)
-	if err != nil {
-		return "", err
-	}
-	return readScalarAtField(resp, 1, (*pbReader).readString), nil
-}
-
-// EvalModuleContext runs EvalModule under ctx (see withContext).
-func (js *JS) EvalModuleContext(ctx context.Context, specifier, src string) (string, error) {
-	return js.withContext(ctx, func() (string, error) { return js.EvalModule(specifier, src) })
+	resp, err := js.invokeContext(ctx, midEvalModule, buf)
+	return readScalarAtField(resp, 1, (*pbReader).readString), err
 }
 
 // RunJobs performs one step of the host event loop: due host timers, then the
@@ -253,19 +454,16 @@ func (js *JS) EvalModuleContext(ctx context.Context, specifier, src string) (str
 // step made progress, "2" if work is still pending (wait and call again), "0"
 // if the queue is idle. The host loops on this to run an event loop.
 func (js *JS) RunJobs() (string, error) {
-	buf := pbNewBuf()
-	buf = pbAppendUint64(buf, 1, js.h)
-	resp, err := js.invokeMethod(midRunJobs, buf)
-	if err != nil {
-		return "", err
-	}
-	return readScalarAtField(resp, 1, (*pbReader).readString), nil
+	return js.RunJobsContext(context.Background())
 }
 
 // RunJobsContext runs RunJobs under ctx, so a runaway job (a job that spins)
 // is interrupted on cancellation just like a runaway Eval.
 func (js *JS) RunJobsContext(ctx context.Context) (string, error) {
-	return js.withContext(ctx, js.RunJobs)
+	buf := pbNewBuf()
+	buf = pbAppendUint64(buf, 1, js.h)
+	resp, err := js.invokeContext(ctx, midRunJobs, buf)
+	return readScalarAtField(resp, 1, (*pbReader).readString), err
 }
 
 // u32 runs one interrupt-address accessor (handle in, single uint32 out).
@@ -307,6 +505,9 @@ func (js *JS) AgentSpawn(glue, src string) (uint64, error) {
 	buf = pbAppendUint64(buf, 3, uint64(len(glue)))
 	buf = pbAppendString(buf, 4, src)
 	buf = pbAppendUint64(buf, 5, uint64(len(src)))
+	if err := js.life.startAgents(); err != nil {
+		return 0, err
+	}
 	resp, err := js.invokeMethod(midAgentSpawn, buf)
 	if err != nil {
 		return 0, err
@@ -561,21 +762,18 @@ func (js *JS) NewRealm() (uint64, error) {
 // handle; the reply is the completion value's encoding ({"k":"error",...} on
 // throw). It does NOT drain the job queue.
 func (js *JS) EvalIn(global uint64, src string) (string, error) {
+	return js.EvalInContext(context.Background(), global, src)
+}
+
+// EvalInContext runs EvalIn under ctx (see invokeContext).
+func (js *JS) EvalInContext(ctx context.Context, global uint64, src string) (string, error) {
 	buf := pbNewBuf()
 	buf = pbAppendUint64(buf, 1, js.h)
 	buf = pbAppendUint64(buf, 2, global)
 	buf = pbAppendString(buf, 3, src)
 	buf = pbAppendUint64(buf, 4, uint64(len(src)))
-	resp, err := js.invokeMethod(midEvalIn, buf)
-	if err != nil {
-		return "", err
-	}
-	return readScalarAtField(resp, 1, (*pbReader).readString), nil
-}
-
-// EvalInContext runs EvalIn under ctx (see withContext).
-func (js *JS) EvalInContext(ctx context.Context, global uint64, src string) (string, error) {
-	return js.withContext(ctx, func() (string, error) { return js.EvalIn(global, src) })
+	resp, err := js.invokeContext(ctx, midEvalIn, buf)
+	return readScalarAtField(resp, 1, (*pbReader).readString), err
 }
 
 // NewHTMLDDA returns a fresh [[IsHTMLDDA]] object handle (emulates undefined;
@@ -613,13 +811,70 @@ func (js *JS) UnlockForHostCallback() (relock func()) {
 // invokeMethod runs one RPC on THIS instance's module and folds in the standard
 // bridge error check. The single seam every method funnels through.
 func (js *JS) invokeMethod(mid int32, req []byte) ([]byte, error) {
-	resp, err := js.m.invoke(0, mid, req, invokers[mid])
+	return js.invokeCall(nil, mid, req)
+}
+
+// invokeCall is invokeMethod for c, which is nil for a call that cannot be
+// cancelled.
+func (js *JS) invokeCall(c *call, mid int32, req []byte) ([]byte, error) {
+	resp, err := js.invoke(c, mid, req)
 	if err != nil {
 		return nil, err
 	}
 	if e := pbExtractError(resp); e != nil {
 		return nil, e
 	}
+	return resp, nil
+}
+
+// invoke is Module.invoke for an instance that can end. A trap ends it, and an
+// ended instance is not entered again, not even to free the request: the trap may
+// have left the guest's allocator locked. All of that is decided under the
+// instance's lock, so that a call waiting for it does not enter an instance the
+// call before it ended.
+func (js *JS) invoke(c *call, mid int32, req []byte) (resp []byte, err error) {
+	js.m.mu.Lock()
+	defer js.m.mu.Unlock()
+	if c != nil {
+		close(c.entered)
+		defer js.leave(c)
+		if err := c.ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if err := js.life.ended(); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			trap, ok := r.(error)
+			if !ok {
+				trap = fmt.Errorf("%v", r)
+			}
+			err = fmt.Errorf("wasm trap: %w", trap)
+		}
+		if err != nil {
+			js.life.finish(fmt.Errorf("%w: %w", ErrTerminated, err))
+			resp, err = nil, js.life.ended()
+		}
+	}()
+	g := js.m.g
+	ptr := wasm2go.WasmAlloc(g, wptr(len(req)))
+	copy(wasm2go.Memory(g)[wptrOff(ptr):], req)
+	packed, err := invokers[mid](g, ptr, wptr(len(req)))
+	if err != nil {
+		return nil, err
+	}
+	if mid == midClose {
+		js.life.close()
+	}
+	wasm2go.WasmFree(g, ptr)
+	respPtr, respLen := decodeResult(g, packed)
+	if respLen == 0 {
+		return nil, nil
+	}
+	resp = append(resp, wasm2go.Memory(g)[respPtr:respPtr+respLen]...)
+	wasm2go.WasmFree(g, wptr(respPtr))
 	return resp, nil
 }
 
@@ -634,31 +889,55 @@ func (js *JS) jsNew(maxHeapBytes, nativeStackQuotaBytes uint32) (uint64, error) 
 	return readScalarAtField(resp, 1, (*pbReader).readUint64), nil
 }
 
-// Close destroys the runtime (JS_DestroyContext) and unmaps the linear memory if
-// it came from a shared copy-on-write image.
+// Close destroys the runtime (JS_DestroyContext) and gives the linear memory
+// back. An instance that has ended is not entered again: only its memory is
+// given back. Closing twice is a no-op.
 func (js *JS) Close() error {
+	before := js.life.ended()
 	buf := pbNewBuf()
 	buf = pbAppendUint64(buf, 1, js.h)
 	_, err := js.invokeMethod(midClose, buf)
-	if js.mmapped != nil {
-		base.UnmapMemory(js.mmapped)
-		js.mmapped = nil
+	switch {
+	case errors.Is(err, ErrClosed):
+		return nil
+	case errors.Is(err, ErrTerminated):
+		if !js.life.close() {
+			return nil // another Close gives the memory back
+		}
+		if before != nil {
+			err = nil // reported by the call that ended it
+		}
+		if js.life.hadAgents() {
+			// Agents that nobody can stop may still run on this memory, so it
+			// stays mapped (docs/engine-followups.md, "A trap leaves agents
+			// running").
+			return err
+		}
 	}
+	return errors.Join(err, js.m.release(js.mmapped))
+}
+
+// release gives the linear memory back once no call runs on it: mapped, when
+// the memory is a mapping the instance was handed, or else what the instance
+// reserved itself. The instance is left without a memory, so that a call which
+// was waiting for the lock traps instead of reaching the released addresses.
+func (m *Module) release(mapped []byte) (err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	base.AccessMemory(m.g, func([]byte) {
+		wasm2go.ReleaseMemory(m.g)
+		if mapped != nil {
+			m.g.Memory, m.g.M = nil, nil
+			err = base.UnmapMemory(mapped)
+		}
+	})
 	return err
 }
 
 // Eval runs src as a classic script and returns the {ok,result,error} JSON
 // envelope (see JsEval).
 func (js *JS) Eval(src string) (string, error) {
-	buf := pbNewBuf()
-	buf = pbAppendUint64(buf, 1, js.h)
-	buf = pbAppendString(buf, 2, src)
-	buf = pbAppendUint64(buf, 3, uint64(len(src)))
-	resp, err := js.invokeMethod(midEval, buf)
-	if err != nil {
-		return "", err
-	}
-	return readScalarAtField(resp, 1, (*pbReader).readString), nil
+	return js.EvalContext(context.Background(), src)
 }
 
 // Global returns a handle to this runtime's global object.
@@ -723,23 +1002,20 @@ func (js *JS) Set(obj uint64, name, val string) (string, error) {
 // 0 = undefined) and args — a JSON array of value encodings. The return is one
 // value encoding (possibly {"k":"error",...} when the call threw).
 func (js *JS) Call(fn, this uint64, args string) (string, error) {
+	return js.CallContext(context.Background(), fn, this, args)
+}
+
+// CallContext runs Call under ctx, so a callee that spins is interrupted on
+// cancellation just like a runaway Eval.
+func (js *JS) CallContext(ctx context.Context, fn, this uint64, args string) (string, error) {
 	buf := pbNewBuf()
 	buf = pbAppendUint64(buf, 1, js.h)
 	buf = pbAppendUint64(buf, 2, fn)
 	buf = pbAppendUint64(buf, 3, this)
 	buf = pbAppendString(buf, 4, args)
 	buf = pbAppendUint64(buf, 5, uint64(len(args)))
-	resp, err := js.invokeMethod(midCall, buf)
-	if err != nil {
-		return "", err
-	}
-	return readScalarAtField(resp, 1, (*pbReader).readString), nil
-}
-
-// CallContext runs Call under ctx, so a callee that spins is interrupted on
-// cancellation just like a runaway Eval.
-func (js *JS) CallContext(ctx context.Context, fn, this uint64, args string) (string, error) {
-	return js.withContext(ctx, func() (string, error) { return js.Call(fn, this, args) })
+	resp, err := js.invokeContext(ctx, midCall, buf)
+	return readScalarAtField(resp, 1, (*pbReader).readString), err
 }
 
 // DefineFunction defines a host-backed function `name` on obj. Guest calls

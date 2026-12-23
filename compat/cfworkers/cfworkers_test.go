@@ -1,6 +1,7 @@
 package cfworkers_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -319,5 +320,43 @@ func TestPoolInvalidStatusReturns500AndSurvives(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != 200 || string(body) != "ok" {
 		t.Errorf("instance poisoned: GET /ok = %d %q", resp2.StatusCode, body)
+	}
+}
+
+// A request cancelled inside a builtin that ignores interrupts ends its
+// instance; the pool replaces it.
+func TestPoolReplacesEndedInstance(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool, err := cfworkers.NewPool(cfworkers.PoolConfig{
+		Size: 1,
+		Env: map[string]cfworkers.Binding{"needle": func(js *spidermonkey.JS) (spidermonkey.Value, error) {
+			return js.NewFunction("needle", func(spidermonkey.Config, []spidermonkey.Value) (spidermonkey.Value, error) {
+				cancel()
+				return spidermonkey.ValueOf(strings.Repeat("a", 1<<22) + "b"), nil
+			})
+		}},
+		Source: `let served = 0; export default { async fetch(req, env) {
+			served++;
+			// Past the setTimeout the handler runs in the event loop, under
+			// the request's context.
+			await new Promise((r) => setTimeout(r, 1));
+			if (new URL(req.url).pathname === "/stuck") "a".repeat(1 << 23).indexOf({ toString: env.needle });
+			return new Response(String(served));
+		} }`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	rec := httptest.NewRecorder()
+	pool.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, "GET", "/stuck", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("cancelled request: status %d, want 500", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	pool.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "1" {
+		t.Fatalf("next request: %d %q, want 200 1", rec.Code, rec.Body.String())
 	}
 }

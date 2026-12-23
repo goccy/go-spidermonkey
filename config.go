@@ -13,8 +13,9 @@ type Config struct {
 	// ceiling on everything it can allocate (GC heap, engine data, C stack).
 	// It sizes the allocation the guest grows into; untouched pages never page
 	// in, so headroom is nearly free. Hitting it aborts the guest (the host
-	// gets an error and the instance is spent), so it is a hard host-protection
-	// backstop, not a limit a script recovers from. Zero means the default.
+	// gets an error wrapping ErrTerminated and the instance is spent), so it is
+	// a hard host-protection backstop, not a limit a script recovers from. Zero
+	// means the default.
 	MaxMemoryBytes int
 
 	// Env is the environment the guest sees (and that host functions may read

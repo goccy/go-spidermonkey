@@ -11,7 +11,7 @@ package internal
 // (base.NewSharedSnapshot / base.NewSharedImage); this file says what to image.
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,7 +23,7 @@ import (
 
 const (
 	wasmPageSize = 65536
-	// defaultMaxMemoryBytes is the linear-memory ceiling when Options.MaxMemory
+	// defaultMaxMemoryBytes is the linear-memory ceiling when InstanceOptions.MaxMemory
 	// is 0. It sizes the allocation the guest grows into; untouched pages never
 	// page in, so headroom is nearly free.
 	defaultMaxMemoryBytes = 256 << 20
@@ -37,9 +37,9 @@ const (
 	defaultNativeStackQuota = 4 << 20
 )
 
-// Options configures a new interpreter's wasm instance. All fields are the
+// InstanceOptions configure a new interpreter's wasm instance. All fields are the
 // sandbox's business; the public API maps its Config onto them.
-type Options struct {
+type InstanceOptions struct {
 	// Env receives guest->host calls (the callbacks DefineFunction wires up).
 	// nil means the guest can register nothing.
 	Env base.EnvImports
@@ -58,103 +58,100 @@ type Options struct {
 
 // New brings up an interpreter: its own wasm module (its own linear memory) and
 // one SpiderMonkey runtime, with the interrupt addresses resolved and cached.
-func New(opts Options) (*JS, error) {
+func New(opts InstanceOptions) (js *JS, err error) {
 	maxMem := opts.MaxMemory
 	if maxMem == 0 {
 		maxMem = defaultMaxMemoryBytes
 	}
 	maxMemBytes := uint64(maxMem) / wasmPageSize * wasmPageSize
 
-	wasi := buildWASI(opts)
+	wasi := guestWASI(opts)
 	env := opts.Env
 	if env == nil {
 		env = envStubs{}
 	}
 	m := &Module{}
 
+	// The constructors panic when the host has no address space left for the
+	// memory. Whatever fails, the memory goes back.
+	var mapped []byte
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("internal: starting the interpreter panicked: %v", r)
+		}
+		if err == nil {
+			return
+		}
+		js = nil
+		if m.g != nil {
+			err = errors.Join(err, m.release(mapped))
+		} else if mapped != nil {
+			err = errors.Join(err, base.UnmapMemory(mapped))
+		}
+	}()
+
 	// Fast path: a copy-on-write map of a fully started interpreter. It re-runs
 	// nothing (no start section, no _initialize, no js_new) and inherits the
 	// snapshot's runtime handle.
 	snap := sharedSnapshot(opts.Environ)
 	if mem, err := snap.memory(int(maxMemBytes)); err == nil {
+		mapped = mem
 		m.g = wasm2go.NewFromSnapshot(wasi, env, mem, snap.img.Size(), snap.img.Globals())
 		m.g.MaxMem = maxMemBytes
-		return finishJS(&JS{m: m, h: snap.handle, mmapped: mem})
+		return finishJS(&JS{m: m, h: snap.handle, mmapped: mapped})
 	}
 
 	// No snapshot: start this runtime ourselves — over a shared data-segment
 	// image if one is available, else a private allocation.
-	var mmapped []byte
 	if mem, err := sharedImage().Memory(int(maxMemBytes)); err == nil {
+		mapped = mem
 		m.g = wasm2go.NewWithMemory(wasi, env, mem, sharedImage().Size())
-		mmapped = mem
 	} else {
 		m.g = wasm2go.NewWithWASIReserve(wasi, env, int(maxMemBytes))
 	}
 	m.g.MaxMem = maxMemBytes
 
 	if err := initInstance(m.g); err != nil {
-		unmap(mmapped)
 		return nil, err
 	}
-	js := &JS{m: m, mmapped: mmapped}
+	js = &JS{m: m, mmapped: mapped}
 	h, err := js.jsNew(0, defaultNativeStackQuota)
 	if err != nil {
-		unmap(mmapped)
 		return nil, fmt.Errorf("internal: js_new: %w", err)
 	}
 	if h == 0 {
-		unmap(mmapped)
 		return nil, fmt.Errorf("internal: js_new returned 0 (runtime init failed)")
 	}
 	js.h = h
 	return finishJS(js)
 }
 
-// finishJS resolves and caches the interrupter, tearing down on failure.
+// finishJS resolves and caches the interrupter.
 func finishJS(js *JS) (*JS, error) {
 	ip, err := js.prepareInterrupter()
 	if err != nil {
-		unmap(js.mmapped)
 		return nil, err
 	}
 	js.intr = ip
 	return js, nil
 }
 
-func unmap(mem []byte) {
-	if mem != nil {
-		base.UnmapMemory(mem)
-	}
+// guestWASI is the host surface the engine is given: its environment and its
+// stdio (nil streams read as empty and discard), and nothing else. Every other
+// field of WASIConfig keeps its zero value, which denies: no filesystem is
+// preopened, and no socket, name lookup, process, signal or fork reaches the
+// host. SpiderMonkey exposes none of these to a script anyway; denying at the
+// WASI layer holds even if the engine itself is subverted.
+func guestWASI(opts InstanceOptions) *base.WasiStubs {
+	return base.NewWASI(base.WASIConfig{
+		Env:    opts.Environ,
+		Stdin:  opts.Stdin,
+		Stdout: opts.Stdout,
+		Stderr: opts.Stderr,
+	})
 }
 
-// buildWASI configures a fully sandboxed WASI: the guest's environment, its
-// stdio (defaulting to empty/discard, never the host's), and a filesystem that
-// denies every access. SpiderMonkey exposes no file API for a script to reach it
-// anyway; denying at the WASI layer is belt-and-suspenders.
-func buildWASI(opts Options) *base.WasiStubs {
-	wasi := base.DefaultWASI()
-	wasi.SetEnv(opts.Environ)
-	if opts.Stdin != nil {
-		wasi.SetStdin(opts.Stdin)
-	} else {
-		wasi.SetStdin(bytes.NewReader(nil))
-	}
-	if opts.Stdout != nil {
-		wasi.SetStdout(opts.Stdout)
-	} else {
-		wasi.SetStdout(io.Discard)
-	}
-	if opts.Stderr != nil {
-		wasi.SetStderr(opts.Stderr)
-	} else {
-		wasi.SetStderr(io.Discard)
-	}
-	wasi.SetFSAccessHook(func(string, bool) bool { return false })
-	return wasi
-}
-
-// initModule runs the start section (installs the data segments) and
+// initInstance runs the start section (installs the data segments) and
 // _initialize (the C++ static constructors) under a recover, so a trap in a
 // static initializer surfaces as an error rather than a panic.
 func initInstance(g *base.Module) (err error) {
@@ -216,13 +213,7 @@ func buildSnapshot(environ []string) *snapshot {
 				g, err = nil, fmt.Errorf("starting the interpreter to snapshot panicked: %v", r)
 			}
 		}()
-		wasi := base.DefaultWASI()
-		wasi.SetEnv(environ)
-		wasi.SetStdin(nil)
-		wasi.SetStdout(nil)
-		wasi.SetStderr(nil)
-		wasi.SetFSAccessHook(func(string, bool) bool { return false })
-
+		wasi := guestWASI(InstanceOptions{Environ: environ})
 		g = wasm2go.NewWithWASIReserve(wasi, envStubs{}, defaultMaxMemoryBytes)
 		g.MaxMem = uint64(defaultMaxMemoryBytes)
 		wasm2go.Initialize(g)
@@ -259,13 +250,7 @@ func buildImage() (m *base.Module, err error) {
 			m, err = nil, fmt.Errorf("the engine's start section panicked: %v", r)
 		}
 	}()
-	wasi := base.DefaultWASI()
-	wasi.SetStdin(nil)
-	wasi.SetStdout(nil)
-	wasi.SetStderr(nil)
-	wasi.SetFSAccessHook(func(string, bool) bool { return false })
-
-	m = wasm2go.NewWithWASIReserve(wasi, envStubs{}, defaultMaxMemoryBytes)
+	m = wasm2go.NewWithWASIReserve(guestWASI(InstanceOptions{}), envStubs{}, defaultMaxMemoryBytes)
 	wasm2go.Initialize(m)
 	return m, nil
 }

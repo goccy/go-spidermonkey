@@ -173,7 +173,7 @@ func (e *testEnv) dispatch(key string, argsJSON []byte) []byte {
 func newJS(t *testing.T) (*JS, *testEnv) {
 	t.Helper()
 	env := &testEnv{funcs: map[string]Func{}}
-	js, err := New(Options{Env: env})
+	js, err := New(InstanceOptions{Env: env})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
