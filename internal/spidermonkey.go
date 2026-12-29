@@ -410,6 +410,16 @@ func decodeChildHandle[T any](resp []byte, field uint32, owner any, ctor func(ui
 	return child
 }
 
+// ownHandle attaches the finalizer that frees a handle the caller owns
+// (a result marked wasm_owned_result) to v, a wrapper built without one:
+// an element resolved through resolveAbstractHandle, whose factories never
+// install it because most abstract results are views.
+func ownHandle(v any) {
+	if _, ok := v.(interface{ free() }); ok {
+		runtime.SetFinalizer(v, func(h interface{ free() }) { h.free() })
+	}
+}
+
 // decodeAbstractAs is the abstract-return counterpart of
 // decodeChildHandle: read field f, look up the runtime concrete type
 // via resolveAbstractHandle, type-assert to I, attach keepAlive when
