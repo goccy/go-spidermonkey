@@ -23,6 +23,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -75,6 +76,7 @@ type Pool struct {
 	workers      chan *worker
 	size         int
 	drainTimeout time.Duration
+	cfg          PoolConfig // to replace an instance that has ended
 }
 
 // NewPool builds and warms the pool: every instance boots the module and
@@ -88,7 +90,7 @@ func NewPool(cfg PoolConfig) (*Pool, error) {
 	if drain <= 0 {
 		drain = 30 * time.Second
 	}
-	p := &Pool{workers: make(chan *worker, size), size: size, drainTimeout: drain}
+	p := &Pool{workers: make(chan *worker, size), size: size, drainTimeout: drain, cfg: cfg}
 	var created []*worker
 	for i := 0; i < size; i++ {
 		w, err := newWorker(cfg)
@@ -124,26 +126,47 @@ func (p *Pool) Close() error {
 	return firstErr
 }
 
+// checkout takes an instance out of the pool; the caller puts it back. An
+// instance whose interpreter has ended (a request was cancelled inside a builtin
+// that does not respond to an interrupt, or the engine ran out of memory) is
+// replaced by a new one here.
+func (p *Pool) checkout(ctx context.Context) (*worker, error) {
+	var w *worker
+	select {
+	case w = <-p.workers:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if _, err := w.status.Call(); !errors.Is(err, spidermonkey.ErrTerminated) {
+		return w, nil
+	}
+	fresh, err := newWorker(p.cfg)
+	if err != nil {
+		p.workers <- w // the next checkout tries again
+		return nil, fmt.Errorf("cfworkers: replacing an ended instance: %w", err)
+	}
+	w.close()
+	return fresh, nil
+}
+
 // ServeHTTP checks an instance out of the pool for the request's duration.
 func (p *Pool) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	select {
-	case w := <-p.workers:
-		defer func() { p.workers <- w }()
-		w.serve(rw, req, p.drainTimeout)
-	case <-req.Context().Done():
+	w, err := p.checkout(req.Context())
+	if err != nil {
 		http.Error(rw, "no worker available", http.StatusServiceUnavailable)
+		return
 	}
+	defer func() { p.workers <- w }()
+	w.serve(rw, req, p.drainTimeout)
 }
 
 // Scheduled fires the worker's scheduled() (cron) handler on a pooled
 // instance and drives the loop until it settles. cron is the schedule
 // expression; scheduledTimeMs is the trigger time in Unix ms.
 func (p *Pool) Scheduled(ctx context.Context, cron string, scheduledTimeMs int64) error {
-	var w *worker
-	select {
-	case w = <-p.workers:
-	case <-ctx.Done():
-		return ctx.Err()
+	w, err := p.checkout(ctx)
+	if err != nil {
+		return err
 	}
 	defer func() { p.workers <- w }()
 	return w.runNonFetch(ctx, w.runScheduled, p.drainTimeout,
@@ -153,11 +176,9 @@ func (p *Pool) Scheduled(ctx context.Context, cron string, scheduledTimeMs int64
 // Queue fires the worker's queue() handler with a batch. queueName names the
 // queue; bodies are the message payloads (any JSON-encodable values).
 func (p *Pool) Queue(ctx context.Context, queueName string, bodies []any) error {
-	var w *worker
-	select {
-	case w = <-p.workers:
-	case <-ctx.Done():
-		return ctx.Err()
+	w, err := p.checkout(ctx)
+	if err != nil {
+		return err
 	}
 	defer func() { p.workers <- w }()
 	messages := make([]map[string]any, len(bodies))

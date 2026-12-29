@@ -76,6 +76,9 @@ func (e *hostEnv) Go_host_call(m *base.Module, keyPtr, keyLen, argsPtr, argsLen 
 		return 0 // an empty reply; the guest sees a failed host call
 	}
 	payload := e.safeDispatch(key, argsJSON)
+	if e.js != nil {
+		e.js.raw.EndIfTerminated(m)
+	}
 	if int32(len(payload)) <= outCap {
 		base.AccessMemory(m, func(mem []byte) { copy(mem[outPtr:], payload) })
 	} else {

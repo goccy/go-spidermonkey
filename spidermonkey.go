@@ -7,6 +7,7 @@ package spidermonkey
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"sync"
@@ -27,6 +28,17 @@ type JS struct {
 	agents     *Agents // the agent cluster; resolved lazily by Agents()
 }
 
+// ErrTerminated is wrapped by the error of every call on an interpreter that
+// ended before it was closed. Two things end one: a trap of the engine (an
+// access outside its memory, an abort), and a cancelled context whose script
+// did not respond to the interrupt, because it was inside a builtin that never
+// looks for one. The engine was cut off in the middle of its work, so the
+// interpreter can only be closed.
+var ErrTerminated = internal.ErrTerminated
+
+// ErrClosed is the error of a call on a closed interpreter.
+var ErrClosed = internal.ErrClosed
+
 // New creates a sandboxed interpreter from cfg. The zero Config is a usable,
 // fully sandboxed interpreter.
 func New(cfg Config) (*JS, error) {
@@ -37,7 +49,7 @@ func New(cfg Config) (*JS, error) {
 	if cfg.FS != nil {
 		env.loader = defaultModuleLoader
 	}
-	raw, err := internal.New(internal.Options{
+	raw, err := internal.New(internal.InstanceOptions{
 		Env:       env,
 		Environ:   cfg.Env,
 		Stdin:     cfg.Stdin,
@@ -55,9 +67,12 @@ func New(cfg Config) (*JS, error) {
 
 // Eval runs src as a classic script to synchronous completion — draining the
 // microtask queue — and returns the result. ctx aborts a runaway script: on
-// cancellation the script is interrupted and Eval returns ctx.Err(). Eval does
-// NOT drive timers or other async work; use RunJobs for that. A JavaScript throw
-// is reported in Result (OK=false, Error), not as a Go error.
+// cancellation the script is interrupted and Eval returns ctx.Err(). A script
+// that does not respond within a second of running on, because it is inside one
+// long builtin, ends the interpreter instead: the error then wraps ctx.Err() and
+// ErrTerminated. Eval does NOT drive timers or other async work; use RunJobs for
+// that. A JavaScript throw is reported in Result (OK=false, Error), not as a Go
+// error.
 func (js *JS) Eval(ctx context.Context, src string) (Result, error) {
 	raw, err := js.raw.EvalContext(ctx, src)
 	if err != nil {
@@ -89,7 +104,7 @@ func (js *JS) RunJobs(ctx context.Context) iter.Seq2[Result, error] {
 			}
 			raw, err := js.raw.RunJobsContext(ctx)
 			if err != nil {
-				if ctx.Err() != nil {
+				if ctx.Err() != nil && !errors.Is(err, ErrTerminated) {
 					return // cancelled — stop cleanly, not an error
 				}
 				yield(Result{}, err)
@@ -187,12 +202,6 @@ func (js *JS) SourceIsModule(src string) (bool, error) { return js.raw.SourceIsM
 // in receive are released first (they unwind with an error) so the engine's
 // shutdown join can complete.
 func (js *JS) Close() error {
-	if js.agents != nil {
-		js.agents.close()
-	}
-	if js.global != nil {
-		js.raw.FreeObject(js.global.handle)
-		js.global = nil
-	}
+	js.Agents().close()
 	return js.raw.Close()
 }

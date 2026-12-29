@@ -12,12 +12,11 @@ filesystem, network, or host environment unless you hand it one.
 It is measurably SpiderMonkey: CI runs the official
 [test262](https://github.com/tc39/test262) conformance suite — the full
 suite, ICU, ES modules, `SharedArrayBuffer`/`Atomics` and multi-agent tests
-included — and this embedding passes 52,266 of the 53,406 tests in the
-revision [test262.fyi](https://test262.fyi/) measures the big engines against
-(97.9% counting skips against us; 98.0% of the 53,329 it hosts). That is
-within 0.4 points of the SpiderMonkey nightly shell (98.3% of the same
-revision), and in the core `language` and `built-ins` categories it matches or
-exceeds it — the whole gap is `Intl`/ICU ([details](#conformance-test262)).
+included — and this embedding passes 52,863 of the 53,406 tests in the
+revision [test262.fyi](https://test262.fyi/) measured the big engines against
+in July 2026 (99.0% counting skips against us; 99.1% of the 53,329 it hosts).
+The SpiderMonkey nightly shell of that time, eight Firefox versions older than
+this engine, passes 98.3% ([details](#conformance-test262)).
 
 SpiderMonkey is compiled to `wasm32-wasi` by
 [`goccy/spidermonkey-wasm`](https://github.com/goccy/spidermonkey-wasm), then
@@ -78,7 +77,24 @@ instance's linear memory from another goroutine, and SpiderMonkey's interpreter
 notices it at the next bytecode loop head. That matters — running guest code on
 another goroutine would corrupt the instance's C stack.
 
-The termination is an **uncatchable** exception. A script cannot swallow it:
+A builtin that never reaches a loop head does not see the flag:
+`"a".repeat(1<<23).indexOf("a".repeat(1<<22) + "b")` spends minutes inside one
+native search. When guest code runs on for a second after the interrupt, the
+wasm instance itself is stopped, which works wherever the guest is. That ends the
+interpreter, because the engine was cut off in the middle of its work:
+
+```go
+if errors.Is(err, spidermonkey.ErrTerminated) {
+	js.Close() // only closing is left; every other call returns this error
+}
+```
+
+`ErrTerminated` is also what a trap of the engine returns, such as an abort on
+running out of wasm memory. An interpreter that has had agents (workers) is not
+stopped this way; there the call returns once the builtin does.
+
+The interrupt ends the script with an **uncatchable** exception. A script cannot
+swallow it:
 
 ```js
 try { while (true) {} } catch (e) { 'swallowed' }   // never yields 'swallowed'
@@ -106,13 +122,13 @@ against, so the numbers below are directly comparable — on every change:
 
 | area | pass / run | rate |
 |---|---|---|
-| language | 23,285 / 23,710 | 98.2% |
-| built-ins | 23,316 / 23,594 | 98.8% |
-| intl402 | 3,013 / 3,341 | 90.2% |
+| language | 23,376 / 23,710 | 98.6% |
+| built-ins | 23,499 / 23,594 | 99.6% |
+| intl402 | 3,336 / 3,341 | 99.9% |
 | annexB | 1,058 / 1,086 | 97.4% |
 | harness | 116 / 116 | 100% |
 | staging | 1,478 / 1,482 | 99.7% |
-| **total** | **52,266 / 53,329** | **98.0%** |
+| **total** | **52,863 / 53,329** | **99.1%** |
 
 That is the FULL suite: ICU is compiled in (`Intl.*`, `Temporal`, regexp
 `\p{...}`, Unicode normalization and case folding all run), ES modules load
@@ -125,27 +141,25 @@ wasm2go hosts on a goroutine.
 ### Measured against SpiderMonkey
 
 Counting skipped tests against us — the way test262.fyi counts — this
-embedding passes 52,266 of all 53,406 tests (**97.9%**). On the same revision
-the SpiderMonkey nightly shell (154.0a1) passes 52,489 (**98.3%**); with
-experimental flags, 52,640 (98.6%). The 223-test, 0.4-point gap is not spread
-across the suite — it is almost entirely `Intl`:
+embedding passes 52,863 of all 53,406 tests (**99.0%**). The SpiderMonkey
+nightly shell that test262.fyi ran on the same revision (154.0a1, where this
+engine is Firefox 162) passes 52,489 (**98.3%**); with experimental flags,
+52,640 (98.6%):
 
-| area | this embedding (FF 147) | SpiderMonkey nightly (154) | Δ |
+| area | this embedding (FF 162) | SpiderMonkey nightly (154) | Δ |
 |---|---|---|---|
-| built-ins | 23,316 | 23,272 | **+44** |
-| language | 23,285 | 23,230 | **+55** |
+| built-ins | 23,499 | 23,272 | **+227** |
+| language | 23,376 | 23,230 | **+146** |
 | staging | 1,478 | 1,451 | **+27** |
 | harness | 116 | 116 | 0 |
+| intl402 | 3,336 | 3,336 | 0 |
 | annexB | 1,058 | 1,084 | −26 |
-| intl402 | 3,013 | 3,336 | **−323** |
 
-In the core ECMAScript categories this build matches or *exceeds* the nightly
-shell — it does not carry the nightly's regressions — and the only material
-deficit is `intl402`, where the engine is seven Firefox versions behind (147
-vs 154) and its bundled ICU4X data does not yet cover every locale the newer
-Intl proposals exercise. Closing that gap is engine-build work in
-[`goccy/spidermonkey-wasm`](https://github.com/goccy/spidermonkey-wasm), not a
-limit of running SpiderMonkey as Go.
+More than half of what fails is a proposal the release build does not turn on
+(`import defer`, source phase imports, immutable `ArrayBuffer`, decorators). Two
+failures come from the other direction: Firefox 162 ships RegExp Buffer
+Boundaries (`\A`, `\z`), which the pinned revision of the suite still expects to
+be a syntax error.
 
 Only 77 tests are skipped, each accounted with its printed reason: 64
 `ShadowRealm` (a proposal off by default in the stock SpiderMonkey shell too),
@@ -154,7 +168,7 @@ Only 77 tests are skipped, each accounted with its printed reason: 64
 skip set is decided by probing the running engine, so a feature the build
 actually ships is never hidden — `Atomics.pause`, for one, is shipped and runs.
 
-The 1,063 failures are pinned one by one in
+The 466 failures are pinned one by one in
 [`test262/expectations.json`](./test262/expectations.json) — CI is green
 exactly when the delta is the documented one, so a regression and a silent
 improvement both fail the run. The negative-test judge matches each expected
@@ -195,15 +209,16 @@ environment, and stdio that goes nowhere.
 
 ## Performance
 
-`bench/` runs the same JavaScript on three engines. Apple M5, Go 1.26, `-benchtime 10x`:
+`bench/` runs the same JavaScript on three engines. Apple M5 (arm64), Go 1.26,
+`-benchtime 10x`, median of five runs:
 
 | | fib(30) | loop sum (1e6) | boot | allocs on the loop |
 |---|---|---|---|---|
-| go-spidermonkey | 171 ms | 37 ms | 0.3 ms | 27 |
-| [goja](https://github.com/dop251/goja) (pure Go) | 182 ms | 48 ms | 2 µs | 2,000,000 |
-| node (V8, JIT) | ~3 ms | ~1 ms | 43 ms | — |
+| go-spidermonkey | 152 ms | 36 ms | 0.3 ms | 24 |
+| [goja](https://github.com/dop251/goja) (pure Go) | 166 ms | 45 ms | 2 µs | 2,000,000 |
+| node (V8, JIT) | ~4 ms | ~2 ms | 40 ms | — |
 
-Node's row subtracts its 43 ms process startup, which every one of its iterations
+Node's row subtracts its 40 ms process startup, which every one of its iterations
 pays. It is not a peer: V8 JITs, and a JIT cannot emit machine code from inside a
 wasm sandbox, so this engine runs SpiderMonkey's portable baseline
 interpreter — enabled at runtime since the v0.2.4 bundle (spidermonkey-wasm
@@ -211,9 +226,9 @@ v0.2.5), which also transpiles the engine's atomic accesses to inline Go
 intrinsics. The ceiling is there to be honest about the cost of the sandbox.
 
 Against goja — the like-for-like comparison, since both interpret —
-go-spidermonkey is now faster on both workloads: a little ahead on the
-call-bound `fib`, about a quarter faster on the dispatch-bound loop. And it does
-that with **27 allocations against goja's two million**: the guest's values live
+go-spidermonkey is faster on both workloads: a little ahead on the
+call-bound `fib`, about a fifth faster on the dispatch-bound loop. And it does
+that with **24 allocations against goja's two million**: the guest's values live
 inside the wasm instance's linear memory, so they never touch the Go heap and
 never enter a Go GC cycle.
 
@@ -236,7 +251,7 @@ cd bench && go test -run TestMemoryFootprint -v ./...
   generated bridge `spidermonkey.go`, the tests and the benchmarks.
 - **The SpiderMonkey engine is not MIT.** It reaches your program through the
   [`spidermonkeywasm2go`](https://github.com/goccy/spidermonkeywasm2go)
-  dependency — SpiderMonkey (Mozilla Firefox 147.0.4) translated to Go — which
+  dependency — SpiderMonkey (Mozilla Firefox 162.0.2) translated to Go — which
   is a derivative work of SpiderMonkey and keeps SpiderMonkey's own license, the
   Mozilla Public License, Version 2.0. That license text lives in that
   repository; no SpiderMonkey-derived bytes are vendored here.
